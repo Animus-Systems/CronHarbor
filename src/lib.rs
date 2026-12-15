@@ -17,6 +17,8 @@ pub mod process;
 pub mod scheduler;
 pub mod server;
 pub mod store;
+#[cfg(target_os = "linux")]
+mod trusted_launch_transport;
 #[cfg(feature = "webhooks")]
 pub mod webhooks;
 

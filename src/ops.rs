@@ -1,4 +1,8 @@
 //! SQLite backup and explicit offline restore. A restored store never auto-resumes.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "ops_v6_tests.rs"]
+mod v6_tests;
+
 use crate::{
     Error, Result,
     store::{private_directory, secure_file},
@@ -106,9 +110,11 @@ fn check_database(connection: &Connection) -> Result<u32> {
     Ok(version)
 }
 
-fn check_compatible_schema(connection: &Connection, expected: u32) -> Result<()> {
+fn check_compatible_schema(connection: &Connection, expected: Option<u32>) -> Result<u32> {
     let version = check_database(connection)?;
-    if version != expected || !(1..=crate::store::SCHEMA_VERSION).contains(&version) {
+    if expected.is_some_and(|expected| version != expected)
+        || !(1..=crate::store::SCHEMA_VERSION).contains(&version)
+    {
         return Err(Error::new(
             "SCHEMA_UNSUPPORTED",
             "Snapshot requires a different binary",
@@ -131,7 +137,7 @@ fn check_compatible_schema(connection: &Connection, expected: u32) -> Result<()>
             }
         }
     }
-    Ok(())
+    Ok(version)
 }
 
 #[cfg(test)]
@@ -212,7 +218,7 @@ pub fn backup(
             thread::sleep(Duration::from_millis(2));
         }
         drop(copy);
-        let schema_version = check_database(&destination)?;
+        let schema_version = check_compatible_schema(&destination, None)?;
         drop(destination);
         File::open(&temporary)
             .and_then(|file| file.sync_all())
@@ -248,6 +254,24 @@ pub fn restore(
     cutoff_us: Option<i64>,
     evidence: &str,
     replace: bool,
+) -> Result<RestoreMarker> {
+    restore_for_platform(
+        state_dir,
+        backup_path,
+        cutoff_us,
+        evidence,
+        replace,
+        cfg!(target_os = "linux"),
+    )
+}
+
+fn restore_for_platform(
+    state_dir: &Path,
+    backup_path: &Path,
+    cutoff_us: Option<i64>,
+    evidence: &str,
+    replace: bool,
+    supports_trusted_launch: bool,
 ) -> Result<RestoreMarker> {
     if evidence.trim().len() < 8 || evidence.len() > 4096 {
         return Err(Error::new(
@@ -337,7 +361,8 @@ pub fn restore(
             return Err(failure());
         }
         let donor = Connection::open_with_flags(&temporary, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        check_compatible_schema(&donor, manifest.schema_version)?;
+        let version = check_compatible_schema(&donor, Some(manifest.schema_version))?;
+        crate::store::require_launch_platform(&donor, i64::from(version), supports_trusted_launch)?;
         drop(donor);
         Ok(())
     })();

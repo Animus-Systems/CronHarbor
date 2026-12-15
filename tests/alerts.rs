@@ -1,15 +1,29 @@
 use cronharbor::{application, contracts::AppCommand, store::Store};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+
+fn assert_alert_migration_in_current_catalog(db: &rusqlite::Connection) {
+    let version: u32 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 6);
+    let checksum: String = db
+        .query_row(
+            "SELECT checksum FROM schema_migrations WHERE version=5",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let alert_sql = include_str!("../migrations/0005_alert_deliveries.sql");
+    assert_eq!(checksum, format!("{:x}", Sha256::digest(alert_sql)));
+}
 
 #[test]
 fn alert_schema_is_present_and_disabled_installations_do_not_capture_history() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = Store::open(&directory.path().join("state")).unwrap();
     let db = rusqlite::Connection::open(directory.path().join("state/state.db")).unwrap();
-    let version: u32 = db
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 5, "outbound alert state needs its own migration");
+    assert_alert_migration_in_current_catalog(&db);
     let command = serde_json::from_value::<AppCommand>(json!({"action":"alert_status"})).unwrap();
     let status = application::execute(&mut store, command, None).unwrap();
     assert_eq!(status["configuration_state"], "disabled");
@@ -1024,7 +1038,6 @@ fn alert_administration_requires_global_admin_and_unscoped_operations_authority(
 }
 #[test]
 fn genuine_schema_four_upgrade_adds_empty_alert_state_without_rewriting_prior_migrations() {
-    use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state");
@@ -1054,11 +1067,7 @@ fn genuine_schema_four_upgrade_adds_empty_alert_state_without_rewriting_prior_mi
     let store = Store::open(&path).unwrap();
     assert_eq!(store.alert_status().unwrap().outstanding, 0);
     let db = rusqlite::Connection::open(path.join("state.db")).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        5
-    );
+    assert_alert_migration_in_current_catalog(&db);
     assert!(std::fs::read_dir(path).unwrap().any(|entry| {
         entry
             .unwrap()

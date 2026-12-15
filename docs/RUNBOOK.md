@@ -91,6 +91,63 @@ Scheduled jobs support five numeric cron fields, IANA time zones, explicit DST f
 
 Cancelling during retry backoff removes the pending retry and cancels the execution. The failed attempt remains in history with its original error; the original run operation reports cancellation.
 
+### Linux trusted launch receiver contract
+
+`spec.execution.trustedLaunch` is an optional FILE-owned definition field for
+native `ScheduledJob` and `OneShotJob` receivers on Linux. It requires `version: 1`
+and a quoted `payloadSha256`: 64 lowercase hex characters for the exact raw
+application payload. Omit the entire field for legacy behavior; `null` is not an
+opt-in or opt-out value. Validate/Plan inspect the definition, not the receiver or
+its business permissions. Remote definition mutation cannot adopt this field.
+Only a first attempt with retry policy `never` and `maxAttempts: 1` is supported;
+services, probes, resource-limit wrappers, shells, scripts, launchers and delegated
+receivers are outside the contract. CronHarbor does not infer a compliant receiver
+from ELF format: the operator must vet the program. An unsupported or unverified
+trusted launch is never dispatched as an ordinary process. Once the current
+revision opts in, older legacy-pinned queued work for that workload is settled
+as superseded at dispatch, before it can start. Work already started is not
+stopped by applying a revision; it and existing UNKNOWN attempts still reserve
+capacity. Review and drain or reconcile outstanding work before changing modes.
+
+Use a physical absolute path to the operator-controlled native ELF file and a
+private installation directory with a sufficiently short physical path for the
+Linux AF_UNIX address limit. State and executable ancestors must be owner/root
+controlled (sticky shared ancestors are permitted), without symlink traversal in
+the pinned path. The file must have owner execute permission, no set-ID bits or
+group/world writes. The daemon executes the pinned inode through `/proc/self/fd`
+and verifies the exact live direct child's effective/real UID and `/proc/PID/exe`
+against the pin before accepting the claim and again before issuing ACK. This
+requires readable procfs and a common UID/PID namespace. It is not isolation from
+root or other trusted code running under the same UID.
+
+`CRONHARBOR_TRUSTED_LAUNCH_ROUTE` locates one owner-only stream socket under that
+installation. It is neither grant nor identity. The receiver must independently
+verify the installation, kernel peer credentials, actual parent PID and pinned
+CronHarbor executable identity before trusting any offer. Use one bounded,
+close-on-exec connection; no retries, reconnect, descriptor passing or delegation.
+Frames use a type byte, a two-byte unsigned big-endian payload length and up to
+1021 payload bytes. OFFER (`1`) contains a UTF-8 compact JSON array of instance,
+workload, revision, execution and attempt IDs, `SCHEDULE` or `MANUAL`, and the
+payload digest, in that order. Validate the tuple and trigger against independent
+application authority, and verify the exact bytes that will be used. CLAIM (`2`)
+echoes the identical tuple bytes and finishes with a write-half close. Only a
+complete empty ACK (`3`, length zero) followed by EOF on that authenticated stream
+within the receiver's monotonic deadline permits any effect. The scheduler window
+is at most five seconds, further capped by the job timeout; missing, truncated,
+late or unverifiable data means no grant. A scheduler grant does not authorize the
+business operation on its own.
+
+**Storage compatibility:** The v6 binary upgrades v5 state even if no definition
+opts in. A v5 binary cannot open that state or restore a v6 snapshot. The supported
+fallback retains a v6-compatible binary and disables opt-in revisions without
+rewriting claim history. An explicitly authorized restore of an older v5 donor is
+not an in-place rollback and still needs quarantine, cutoff and reconciliation of
+possible effects. Never downgrade by editing schema metadata or removing claims. Ordinary v6 data
+remains portable, but opening or restoring a v6 installation with retained
+trusted revisions or claims requires Linux, even if the current revision opts out.
+A spent claim is not replayable after backup/restore or a daemon restart; missing
+or ambiguous ACK after consume remains `UNKNOWN` and retains capacity.
+
 ## Services and evidence
 
 ```sh
@@ -337,7 +394,7 @@ Backups use SQLite's backup API, integrity/foreign-key checks, a SHA-256 manifes
 
 The local backup command waits up to 90 seconds for its response. This is a client timeout, not an end-to-end backup limit. The daemon admits one backup at a time and records its completion; a worker copies and verifies the snapshot using a read-only connection to the live database. A second backup receives `BACKUP_BUSY`. If the response is lost or times out, inspect the named snapshot and manifest, verify their integrity and audit evidence, and reconcile the outcome before retrying. Do not assume a timeout means no backup was written.
 
-Schema version 3 bounded authentication rejection history; version 4 adds logical log streams, segments and the installation log policy; version 5 adds incident markers and the alert outbox. Upgrade preserves a private pre-migration database backup. Earlier supported snapshots upgrade under restore quarantine. Older binaries cannot open the new schema; rollback requires the matching older binary and a verified pre-upgrade snapshot, followed by normal restore reconciliation.
+Schema version 3 bounded authentication rejection history; version 4 added logical log streams, segments and the installation log policy; version 5 added incident markers and the alert outbox. The current schema, version 6, adds trusted launch claims. Upgrade preserves a private pre-migration database backup. Earlier supported snapshots upgrade under restore quarantine. Older binaries cannot open schema 6. See [trusted launch storage compatibility](#linux-trusted-launch-receiver-contract) for fallback and older-donor restore requirements.
 
 Transfer the snapshot and its `.db.manifest.json` sidecar together. Both must be regular files owned by the restoring user with no group/other permissions or additional hard links. Symlink or FIFO sidecars are rejected before installation; preserve mode 0600 when archiving or moving backups.
 

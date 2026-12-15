@@ -337,7 +337,7 @@ fn version_two_upgrade_bounds_old_rejections_without_deleting_trusted_audits() {
     let version: i64 = database
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let rejects: i64 = database
         .query_row(
             "SELECT count(*) FROM audit_events WHERE action='auth.reject'",

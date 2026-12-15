@@ -25,6 +25,11 @@ use crate::{
     store::{Launch, Store, protect_socket},
 };
 
+#[cfg(target_os = "linux")]
+mod trusted_launch;
+#[cfg(all(test, target_os = "linux"))]
+mod trusted_launch_tests;
+
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -206,7 +211,28 @@ pub fn run_with_settings(
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     validate_alert_config(alerts.as_ref())?;
-    let mut store = Store::open_with_alerts(directory, alerts.as_ref())?;
+    let store = Store::open_with_alerts(directory, alerts.as_ref())?;
+    run_with_store(
+        store,
+        manifests,
+        paused,
+        alerts,
+        shutdown,
+        #[cfg(all(test, target_os = "linux"))]
+        None,
+    )
+}
+
+fn run_with_store(
+    mut store: Store,
+    manifests: &[Manifest],
+    paused: bool,
+    alerts: Option<crate::config::AlertConfig>,
+    shutdown: Arc<AtomicBool>,
+    #[cfg(all(test, target_os = "linux"))] before_native_spawn: Option<&dyn Fn(&Path)>,
+) -> Result<()> {
+    #[cfg(not(feature = "webhooks"))]
+    let _ = alerts;
     #[cfg(feature = "webhooks")]
     let mut alert_worker = alerts
         .map(crate::webhooks::WebhookWorker::spawn)
@@ -244,6 +270,8 @@ pub fn run_with_settings(
         store.set_setting("global_paused", "true")?;
     }
     store.retain_logs()?;
+    #[cfg(target_os = "linux")]
+    trusted_launch::retire_recovered_routes(&store)?;
     let socket = store.directory.join("control.sock");
     match fs::symlink_metadata(&socket) {
         Ok(meta)
@@ -271,6 +299,8 @@ pub fn run_with_settings(
             .map_err(|_| Error::new("SIGNAL_UNAVAILABLE", "Cannot register shutdown handler"))?;
     }
     let mut native: Vec<(Launch, RunningProcess)> = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut handoffs = BTreeMap::<String, trusted_launch::Handoff>::new();
     let mut pending: Vec<PendingStart> = Vec::new();
     let mut external: Vec<ExternalWatch> = Vec::new();
     // UNKNOWN keeps its capacity reservation and original deadline across reattachment.
@@ -307,11 +337,15 @@ pub fn run_with_settings(
         // Observe every source and revoke uncertain captures before any stream may rotate or reclaim.
         let mut native_observations = Vec::with_capacity(native.len());
         for (launch, process) in &mut native {
-            if stopping
+            let cancelled = stopping
                 || store.cancel_requested(&launch.attempt_id)?
-                || store.service_should_stop(launch)?
-            {
+                || store.service_should_stop(launch)?;
+            if cancelled {
                 process.cancel();
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(handoff) = handoffs.get_mut(&launch.attempt_id) {
+                handoff.poll(process, &mut store, cancelled, &shutdown);
             }
             let observed = process.poll_with_capture_budget(&mut store, &mut 0);
             if observed.is_err() {
@@ -342,6 +376,10 @@ pub fn run_with_settings(
             store.record_probe_events(&native[index].0, &probe_events)?;
             match polled {
                 Ok(Some(mut outcome)) => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(handoff) = handoffs.remove(&native[index].0.attempt_id) {
+                        handoff.fence(&mut outcome);
+                    }
                     if stopping && !requested && outcome.state == EndState::Cancelled {
                         outcome.error_code = Some("DAEMON_SHUTDOWN");
                     }
@@ -355,6 +393,8 @@ pub fn run_with_settings(
                     index += 1;
                 }
                 Err(_) => {
+                    #[cfg(target_os = "linux")]
+                    handoffs.remove(&native[index].0.attempt_id);
                     native[index].1.freeze_capture(&store)?;
                     let outcome = unknown_outcome("EXECUTOR_UNAVAILABLE");
                     store.finish(&native[index].0, &outcome, now)?;
@@ -639,6 +679,20 @@ pub fn run_with_settings(
                 let Some(launch) = store.claim_due(crate::now_us())? else {
                     break;
                 };
+                #[cfg(target_os = "linux")]
+                if launch.manifest.spec.execution.trusted_launch.is_some() {
+                    if let Some((process, handoff)) = trusted_launch::dispatch(
+                        &mut store,
+                        &launch,
+                        &shutdown,
+                        #[cfg(test)]
+                        before_native_spawn,
+                    )? {
+                        handoffs.insert(launch.attempt_id.clone(), handoff);
+                        native.push((launch, process));
+                    }
+                    continue;
+                }
                 dispatch(
                     &mut store,
                     launch,
@@ -705,6 +759,9 @@ fn dispatch(
     pending: &mut Vec<PendingStart>,
     external_deadlines: &mut BTreeMap<String, Option<Instant>>,
 ) -> Result<()> {
+    if store.fence_legacy_start(&launch, crate::now_us())? {
+        return Ok(());
+    }
     if launch.manifest.spec.execution.adapter == "process" {
         store.retain_logs()?;
         store.start_requested(&launch.attempt_id, crate::now_us())?;

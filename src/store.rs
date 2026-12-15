@@ -17,14 +17,35 @@ use crate::{
 
 pub(crate) const MIGRATION2: &str = include_str!("../migrations/0002_runtime.sql");
 pub(crate) const MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
-pub(crate) const SCHEMA_VERSION: u32 = 5;
+pub(crate) const SCHEMA_VERSION: u32 = 6;
 pub(crate) const MIGRATIONS: &[(u32, &str)] = &[
     (1, MIGRATION),
     (2, MIGRATION2),
     (3, include_str!("../migrations/0003_auth_rejections.sql")),
     (4, include_str!("../migrations/0004_log_streams.sql")),
     (5, include_str!("../migrations/0005_alert_deliveries.sql")),
+    (
+        6,
+        include_str!("../migrations/0006_trusted_launch_claims.sql"),
+    ),
 ];
+pub(crate) fn require_launch_platform(
+    connection: &Connection,
+    version: i64,
+    supports_trusted_launch: bool,
+) -> Result<()> {
+    // The presence check is deliberately conservative, not launch authorization.
+    if !supports_trusted_launch && version >= 6 && connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trusted_launch_claims) OR EXISTS(
+           SELECT 1 FROM workload_revisions WHERE json_type(spec_json,'$.spec.execution.trustedLaunch') IS NOT NULL
+         )",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        return Err(Error::new("SCHEMA_UNSUPPORTED", "State with retained trusted launch evidence requires Linux"));
+    }
+    Ok(())
+}
+
 struct OwnerLock(File);
 impl Drop for OwnerLock {
     fn drop(&mut self) {
@@ -41,6 +62,8 @@ pub struct Store {
     last_auth_rejection: Option<Instant>,
     pub(crate) alert_policy: crate::alerts::AlertCapturePolicy,
     pub(crate) alert_worker_unavailable: bool,
+    #[cfg(target_os = "linux")]
+    trusted_incarnation: std::sync::Arc<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +176,24 @@ impl Store {
         directory: &Path,
         alerts: Option<&crate::config::AlertConfig>,
     ) -> Result<Self> {
+        Self::open_schema(
+            directory,
+            alerts,
+            SCHEMA_VERSION,
+            MIGRATIONS.iter().copied(),
+        )
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn open_v5_fixture(directory: &Path) -> Result<Self> {
+        Self::open_schema(directory, None, 5, MIGRATIONS[..5].iter().copied())
+    }
+
+    fn open_schema(
+        directory: &Path,
+        alerts: Option<&crate::config::AlertConfig>,
+        schema_version: u32,
+        migrations: impl IntoIterator<Item = (u32, &'static str)>,
+    ) -> Result<Self> {
         let alert_policy = crate::alerts::AlertCapturePolicy::from_config(alerts)?;
         let directory = private_directory(directory)?;
         let admission_policy = crate::admission::load(&directory)?;
@@ -212,16 +253,17 @@ impl Store {
                 "SQLite runtime lacks a known WAL-reset fix",
             ));
         }
-        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;")?;
-        if let Some(policy) = &admission_policy {
-            crate::admission::configure(&connection, policy)?;
-        }
         let current: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if !(0..=i64::from(SCHEMA_VERSION)).contains(&current) {
+        if !(0..=i64::from(schema_version)).contains(&current) {
             return Err(Error::new(
                 "SCHEMA_UNSUPPORTED",
                 "Database schema version is unsupported",
             ));
+        }
+        require_launch_platform(&connection, current, cfg!(target_os = "linux"))?;
+        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;")?;
+        if let Some(policy) = &admission_policy {
+            crate::admission::configure(&connection, policy)?;
         }
         if current == 0 {
             let count:i64=connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",[],|r|r.get(0))?;
@@ -232,7 +274,7 @@ impl Store {
                 ));
             }
         }
-        for &(number, sql) in MIGRATIONS {
+        for (number, sql) in migrations {
             let hash = format!("{:x}", Sha256::digest(sql.as_bytes()));
             if current < i64::from(number) {
                 if current > 0 && i64::from(number) == current + 1 {
@@ -277,6 +319,8 @@ impl Store {
             last_auth_rejection: None,
             alert_policy,
             alert_worker_unavailable: false,
+            #[cfg(target_os = "linux")]
+            trusted_incarnation: std::sync::Arc::new(()),
         };
         if store.setting("instance_id")?.is_none() {
             store.set_setting("instance_id", &id())?;
@@ -733,12 +777,38 @@ impl Store {
         Ok(())
     }
     pub fn running(&mut self, launch: &Launch, pid: u32, now: i64) -> Result<()> {
-        let handle = serde_json::json!({"pid":pid,"launchNonce":launch.launch_nonce});
-        self.running_handle(launch, &handle.to_string(), now)
+        self.running_handle(launch, &Self::native_handle(launch, pid), now)
+    }
+    fn native_handle(launch: &Launch, pid: u32) -> String {
+        serde_json::json!({"pid":pid,"launchNonce":launch.launch_nonce}).to_string()
     }
     pub fn running_handle(&mut self, launch: &Launch, handle: &str, now: i64) -> Result<()> {
         let tx = self.connection.transaction()?;
-        let changed=tx.execute("UPDATE attempts SET state='RUNNING',external_handle_json=?1,error_code=NULL,finished_at_us=NULL,started_at_us=COALESCE(started_at_us,?2) WHERE id=?3 AND state IN('START_REQUESTED','UNKNOWN')",params![handle,now,launch.attempt_id])?;
+        Self::persist_running(&tx, launch, handle, now, true)?;
+        tx.commit()?;
+        self.observe_running(launch, now)
+    }
+    fn persist_running(
+        tx: &Transaction<'_>,
+        launch: &Launch,
+        handle: &str,
+        now: i64,
+        allow_external_reattach: bool,
+    ) -> Result<()> {
+        // Only the external watchers can verify reattachment; native UNKNOWN is not a new start.
+        let changed = tx.execute(
+            "UPDATE attempts SET state='RUNNING',external_handle_json=?1,error_code=NULL,
+             finished_at_us=NULL,started_at_us=COALESCE(started_at_us,?2)
+             WHERE id=?3 AND execution_id=?4 AND (state='START_REQUESTED' OR
+               (?5 AND state='UNKNOWN' AND executor_kind IN('docker','systemd')))",
+            params![
+                handle,
+                now,
+                launch.attempt_id,
+                launch.execution_id,
+                allow_external_reattach
+            ],
+        )?;
         if changed != 1 {
             return Err(Error::new(
                 "STATE_CONFLICT",
@@ -749,20 +819,22 @@ impl Store {
             "UPDATE executions SET state='RUNNING' WHERE id=?1",
             [&launch.execution_id],
         )?;
-        crate::logs::ensure_stream(&tx, launch, now)?;
+        crate::logs::ensure_stream(tx, launch, now)?;
         if launch.manifest.kind == "Service" {
             tx.execute("UPDATE service_instances SET observed_state='STARTING',external_handle_json=?1,last_observed_at_us=?2 WHERE workload_id=(SELECT workload_id FROM executions WHERE id=?3)",params![handle,now,launch.execution_id])?;
         }
         event(
-            &tx,
+            tx,
             "execution.running",
             None,
             Some(&launch.execution_id),
             serde_json::json!({"attempt_id":launch.attempt_id}),
             now,
         )?;
-        audit(&tx, "execution.running", &launch.attempt_id, now)?;
-        tx.commit()?;
+        audit(tx, "execution.running", &launch.attempt_id, now)?;
+        Ok(())
+    }
+    fn observe_running(&self, launch: &Launch, now: i64) -> Result<()> {
         self.record_adapter_observation(
             &launch.manifest.spec.execution.adapter,
             "AVAILABLE",
@@ -846,6 +918,41 @@ impl Store {
             launch_nonce: launch.launch_nonce.clone(),
         })
     }
+    /// Settle an older legacy intent before spawn if the current revision requires a grant.
+    pub(crate) fn fence_legacy_start(&mut self, launch: &Launch, now: i64) -> Result<bool> {
+        if launch.manifest.kind == "Service"
+            || launch.manifest.spec.execution.trusted_launch.is_some()
+        {
+            return Ok(false);
+        }
+        let current: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT r.spec_json FROM executions e JOIN workloads w ON w.id=e.workload_id
+             JOIN workload_revisions r ON r.workload_id=w.id AND r.id=w.current_revision_id
+             WHERE e.id=?1 AND e.revision_id!=r.id",
+                [&launch.execution_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        if Manifest::parse(&current)?
+            .spec
+            .execution
+            .trusted_launch
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let mut outcome = crate::process::Outcome::rejected();
+        outcome.state = crate::process::EndState::Cancelled;
+        outcome.error_code = Some("REVISION_SUPERSEDED");
+        self.finish_attempt(launch, &outcome, now, true)?;
+        Ok(true)
+    }
+
     pub(crate) fn reject_before_start(&mut self, launch: &Launch, now: i64) -> Result<()> {
         self.finish_attempt(launch, &crate::process::Outcome::rejected(), now, true)
     }
@@ -1540,6 +1647,9 @@ pub fn protect_socket(path: &Path) -> Result<()> {
         )
     })
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) mod trusted_launch;
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,51 @@
 use cronharbor::config::{MAX_CONFIG_BYTES, Manifest, parse_yaml};
 
 #[test]
+fn public_trusted_launch_round_trips_without_changing_legacy_hashes() {
+    let source = include_str!("../examples/hello.yaml");
+    let (canonical, hash) = Manifest::parse(source).unwrap().canonical().unwrap();
+    // Pin the bytes against the original v5 binary, not a serializer round trip.
+    assert_eq!(
+        hash,
+        "cd638c90cfd1631b6703174bec292423364c99c364a1d8bd76f21f74f797dd8e"
+    );
+    assert!(!canonical.contains("trustedLaunch"));
+    let source = source.replace(
+        "    adapter: process",
+        &format!(
+            "    adapter: process\n    trustedLaunch: {{version: 1, payloadSha256: '{}'}}",
+            "a".repeat(64)
+        ),
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let (pinned, new_hash) = Manifest::parse(&source).unwrap().canonical().unwrap();
+        assert_ne!(hash, new_hash);
+        assert!(pinned.contains("trustedLaunch"));
+        assert_eq!(
+            Manifest::parse(&pinned).unwrap().canonical().unwrap(),
+            (pinned, new_hash)
+        );
+        for invalid in [
+            source.replace("version: 1", "version: 2"),
+            source.replace("owner: file", "owner: api"),
+            source.replace(&"a".repeat(64), &"A".repeat(64)),
+            source.replace(
+                &format!("{{version: 1, payloadSha256: '{}'}}", "a".repeat(64)),
+                "null",
+            ),
+        ] {
+            assert_eq!(
+                Manifest::parse(&invalid).unwrap_err().code,
+                "CONFIG_INVALID"
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(Manifest::parse(&source).unwrap_err().code, "CONFIG_INVALID");
+}
+
+#[test]
 fn collection_and_nested_alias_expansion_share_the_scalar_and_node_budgets() {
     let collection = format!(
         "[&a [{}], {}]",

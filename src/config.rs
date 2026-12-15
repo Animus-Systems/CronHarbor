@@ -8,6 +8,9 @@ pub const MAX_CONFIG_BYTES: usize = 65_536;
 pub const GRACE_US: i64 = 60_000_000;
 pub const MAX_STOP_GRACE_SECONDS: u64 = 900;
 
+#[cfg(all(test, target_os = "linux"))]
+mod trusted_launch_tests;
+
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Manifest {
@@ -144,7 +147,37 @@ pub struct Execution {
     pub systemd: Option<crate::external::SystemdSpec>,
     #[serde(default)]
     pub limits: ResourceLimits,
+    /// Linux FILE-owned jobs only. A payload pin is not authority to launch or perform an effect.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_trusted_launch"
+    )]
+    #[schemars(with = "TrustedLaunchOptIn")]
+    pub trusted_launch: Option<TrustedLaunchOptIn>,
 }
+
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TrustedLaunchOptIn {
+    #[schemars(range(min = 1, max = 1))]
+    pub version: u8,
+    #[schemars(length(min = 64, max = 64), regex(pattern = "^[a-f0-9]{64}$"))]
+    pub payload_sha256: String,
+}
+
+fn read_trusted_launch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<TrustedLaunchOptIn>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if !value.is_object() {
+        return Err(serde::de::Error::custom("trustedLaunch requires a mapping"));
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 fn cwd() -> String {
     "/tmp".into()
 }
@@ -394,6 +427,9 @@ impl<'de> serde::de::Visitor<'de> for ConfigKeyVisitor {
     }
 }
 pub fn parse_yaml<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    decode_config(parse_yaml_value(bytes)?)
+}
+fn parse_yaml_value(bytes: &[u8]) -> Result<serde_json::Value> {
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(invalid("Configuration exceeds 64 KiB"));
     }
@@ -445,6 +481,9 @@ pub fn parse_yaml<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
                 _ => invalid("Configuration does not match the supported schema"),
             }
         })?;
+    Ok(value)
+}
+fn decode_config<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T> {
     serde_json::from_value(value)
         .map_err(|_| invalid("Configuration does not match the supported schema"))
 }
@@ -476,7 +515,20 @@ impl Manifest {
         if text.len() > MAX_CONFIG_BYTES {
             return Err(invalid("Manifest exceeds 64 KiB"));
         }
-        let mut value: Self = parse_yaml(text.as_bytes())?;
+        let document = parse_yaml_value(text.as_bytes())?;
+        let named_trusted_launch = document.pointer("/spec/execution/trustedLaunch").is_some()
+            && document.pointer("/spec/restart").is_none()
+            && document.pointer("/spec/shutdown").is_none();
+        let mut value: Self = decode_config(document)?;
+        if value.spec.execution.trusted_launch.is_some() {
+            if !named_trusted_launch {
+                return Err(invalid(
+                    "Trusted launch requires named mappings and no legacy service aliases",
+                ));
+            }
+            value.validate()?;
+            return Ok(value);
+        }
         if let Some(restart) = value.spec.restart.take() {
             value.spec.service.restart = restart.policy;
             value.spec.service.max_restarts = restart.max_attempts;
@@ -585,6 +637,48 @@ impl Manifest {
             e.limits.processes.map(u64::from),
             e.limits.open_files,
         ];
+        if let Some(pin) = &e.trusted_launch {
+            let leaf = Path::new(&e.command)
+                .file_name()
+                .and_then(|name| name.to_str());
+            if !cfg!(target_os = "linux")
+                || pin.version != 1
+                || pin.payload_sha256.len() != 64
+                || !pin
+                    .payload_sha256
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                || !matches!(self.kind.as_str(), "ScheduledJob" | "OneShotJob")
+                || s.owner != "file"
+                || e.adapter != "process"
+                || s.retry.max_attempts != 1
+                || s.retry.policy != "never"
+                || limits.iter().any(Option::is_some)
+                || s.service.readiness.is_some()
+                || s.service.liveness.is_some()
+                || s.service.http_readiness.is_some()
+                || s.restart.is_some()
+                || s.shutdown.is_some()
+                || leaf.is_none_or(|name| {
+                    matches!(
+                        name,
+                        "sh" | "bash"
+                            | "dash"
+                            | "ash"
+                            | "zsh"
+                            | "ksh"
+                            | "fish"
+                            | "env"
+                            | "prlimit"
+                            | "busybox"
+                    )
+                })
+            {
+                return Err(invalid(
+                    "Trusted launch requires a FILE-owned Linux job using a direct receiver without retries, probes or wrappers",
+                ));
+            }
+        }
         if limits.contains(&Some(0))
             || (e.adapter != "process" && limits.iter().any(Option::is_some))
         {

@@ -247,8 +247,37 @@ pub struct RunningProcess {
 
 impl RunningProcess {
     pub fn spawn(launch: &Launch, store: &mut Store) -> Result<Self> {
+        Self::spawn_inner(launch, store, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_trusted(
+        launch: &Launch,
+        store: &mut Store,
+        route: &Path,
+        pinned: &Path,
+    ) -> Result<Self> {
+        Self::spawn_inner(launch, store, Some((route, pinned)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn child_for_trusted_handoff(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    fn spawn_inner(
+        launch: &Launch,
+        store: &mut Store,
+        trusted: Option<(&Path, &Path)>,
+    ) -> Result<Self> {
         launch.manifest.validate()?;
         let execution = &launch.manifest.spec.execution;
+        if execution.trusted_launch.is_some() != trusted.is_some() {
+            return Err(Error::new(
+                "START_REJECTED",
+                "Trusted launches require the dedicated native path",
+            ));
+        }
         if execution.adapter != "process" {
             return Err(Error::new(
                 "CONFIG_INVALID",
@@ -257,8 +286,11 @@ impl RunningProcess {
         }
         let env = resolve_environment(execution)?;
         let redactions = secret_values(execution, &env);
-        let executable = std::fs::canonicalize(&execution.command)
-            .map_err(|_| Error::new("START_REJECTED", "Executable is unavailable"))?;
+        let executable = match trusted {
+            Some((_, pinned)) => pinned.to_path_buf(),
+            None => std::fs::canonicalize(&execution.command)
+                .map_err(|_| Error::new("START_REJECTED", "Executable is unavailable"))?,
+        };
         let metadata = std::fs::metadata(&executable)
             .map_err(|_| Error::new("START_REJECTED", "Executable is unavailable"))?;
         if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
@@ -299,7 +331,7 @@ impl RunningProcess {
         }
         let capture_available = capture_available && !capture.truncated;
         let mut command = limited_command(&executable, &execution.limits)?;
-        let mut child = command
+        command
             .args(&execution.args)
             .current_dir(cwd)
             .env_clear()
@@ -317,7 +349,11 @@ impl RunningProcess {
             } else {
                 Stdio::null()
             })
-            .process_group(0)
+            .process_group(0);
+        if let Some((route, _)) = trusted {
+            command.env("CRONHARBOR_TRUSTED_LAUNCH_ROUTE", route);
+        }
+        let mut child = command
             .spawn()
             .map_err(|_| Error::new("START_REJECTED", "Process could not be started"))?;
         let group = match i32::try_from(child.id()) {

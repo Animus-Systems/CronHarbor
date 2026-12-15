@@ -140,6 +140,10 @@
           ],
           "default": null
         },
+        "trustedLaunch": {
+          "description": "Linux FILE-owned jobs only. A payload pin is not authority to launch or perform an effect.",
+          "$ref": "#/$defs/TrustedLaunchOptIn"
+        },
         "workingDirectory": {
           "type": "string",
           "default": "/tmp"
@@ -826,6 +830,28 @@
       "additionalProperties": false,
       "required": [
         "unit"
+      ]
+    },
+    "TrustedLaunchOptIn": {
+      "type": "object",
+      "properties": {
+        "payloadSha256": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 1,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "payloadSha256"
       ]
     }
   }
