@@ -7,6 +7,7 @@ pub(super) mod abrupt_recovery;
 
 const PARENT: &str = "server::trusted_launch_tests::daemon_entrypoint";
 const CHILD: &str = "server::trusted_launch_tests::native_child_entrypoint";
+const OWNER: &str = "server::trusted_launch_tests::owner_entrypoint";
 const PAYLOAD: &[u8] = b"disposable real scheduler request";
 
 #[test]
@@ -88,6 +89,65 @@ fn trusted_real_daemon_grants_only_after_commit() {
 }
 
 #[test]
+fn trusted_missing_owner_confirmation_withholds_ack_after_spend() {
+    run_case("owner-missing");
+}
+
+#[test]
+fn trusted_daemon_waits_for_separate_owner_on_same_committed_attempt() {
+    run_case("owner-confirmed");
+    run_case("owner-disconnected");
+}
+
+#[test]
+fn owner_required_revision_refuses_before_spawn_without_installation_owner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&tmp.path().join("state")).unwrap();
+    let mut document: serde_json::Value = serde_json::to_value(
+        Manifest::parse(
+            &include_str!("../../examples/hello.yaml")
+                .replace("name: hello", "name: manual-example"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    document["spec"]["execution"]["command"] = json!("/bin/true");
+    document["spec"]["execution"]["trustedLaunch"] = json!({"version":2,"payloadSha256":digest()});
+    let manifest = Manifest::parse(&document.to_string()).unwrap();
+    store.apply(&manifest, crate::now_us()).unwrap();
+    crate::application::execute(
+        &mut store,
+        crate::contracts::AppCommand::Run {
+            id: "local/manual-example".into(),
+            idempotency_key: "owner-no-config".into(),
+        },
+        None,
+    )
+    .unwrap();
+    let launch = store.claim_due(crate::now_us()).unwrap().unwrap();
+    assert!(
+        trusted_launch::dispatch(
+            &mut store,
+            &launch,
+            &AtomicBool::new(false),
+            None,
+            None,
+            None
+        )
+        .unwrap()
+        .is_none()
+    );
+    let count: i64 = store
+        .connection
+        .query_row("SELECT count(*) FROM trusted_launch_claims", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(store.history().unwrap().len(), 1);
+}
+
+#[test]
 fn trusted_clean_exit_without_grant_is_not_success() {
     run_case("no-grant");
 }
@@ -108,6 +168,16 @@ fn public_scheduled_file_job_grants_only_after_commit() {
 }
 
 #[test]
+fn public_owner_required_schedule_loads_pins_and_grants_after_live_confirmation() {
+    run_case("scheduled-owner");
+}
+
+#[test]
+fn trusted_v1_scheduled_job_survives_invalid_owner_settings() {
+    run_case("scheduled-invalid-owner");
+}
+
+#[test]
 fn public_restored_schedule_runs_the_attested_receiver_after_cutoff() {
     run_case("scheduled-restored");
 }
@@ -119,23 +189,34 @@ fn daemon_entrypoint() {
     let install = exe.parent().unwrap();
     let mode = std::env::var(crate::trusted_launch_transport::fixture::MODE).unwrap();
     let directory = install.join("state");
-    if matches!(mode.as_str(), "scheduled" | "scheduled-restored") {
+    if matches!(
+        mode.as_str(),
+        "scheduled" | "scheduled-restored" | "scheduled-owner" | "scheduled-invalid-owner"
+    ) {
         run_public_schedule(install, &directory, &exe, &mode);
         mark_completed();
         return;
     }
     let mut store = Store::open(&directory).unwrap();
     if mode == "replacement" {
-        run_with_store(store, &[], false, None, Arc::default(), None).unwrap();
+        run_with_store(store, &[], false, None, Arc::default(), None, None).unwrap();
         mark_completed();
         return;
     }
-    let mut manifest = Manifest::parse(include_str!("../../examples/one-shot.yaml")).unwrap();
+    let mut manifest = if mode.starts_with("owner-") {
+        Manifest::parse(
+            &include_str!("../../examples/hello.yaml")
+                .replace("name: hello", "name: manual-example"),
+        )
+        .unwrap()
+    } else {
+        Manifest::parse(include_str!("../../examples/one-shot.yaml")).unwrap()
+    };
     manifest.spec.execution.command = exe.to_str().unwrap().into();
     manifest.spec.execution.args = ["--ignored", "--exact", CHILD].map(str::to_owned).into();
     fs::write(install.join("mode"), &mode).unwrap();
     manifest.spec.execution.trusted_launch = Some(crate::config::TrustedLaunchOptIn {
-        version: 1,
+        version: if mode.starts_with("owner-") { 2 } else { 1 },
         payload_sha256: digest(),
     });
     store.apply(&manifest, crate::now_us()).unwrap();
@@ -196,7 +277,16 @@ fn daemon_entrypoint() {
             }
             panic!("crash fixture was not killed at the pre-spawn cut");
         };
-        run_with_store(store, &[], false, None, Arc::default(), Some(&pause_at_cut)).unwrap();
+        run_with_store(
+            store,
+            &[],
+            false,
+            None,
+            Arc::default(),
+            Some(&pause_at_cut),
+            None,
+        )
+        .unwrap();
         panic!("crash fixture returned without owner loss");
     }
     let evidence =
@@ -214,9 +304,26 @@ fn daemon_entrypoint() {
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<u32>>(1)?, r.get::<_, Option<i32>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?)),
     )
     };
+    let route = install.join("owner.sock");
+    let owner = matches!(mode.as_str(), "owner-confirmed" | "owner-disconnected")
+        .then(|| OwnedChild::launch(&exe, OWNER, &mode, &route));
+    let required = if let Some(owner) = &owner {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !install.join("owner-ready").is_file() {
+            assert!(Instant::now() < deadline, "owner listener did not start");
+            thread::sleep(Duration::from_millis(5));
+        }
+        Some(trusted_launch::FixtureOwner::Socket {
+            route,
+            exe: exe.clone(),
+            pid: i32::try_from(owner.0.id()).unwrap(),
+        })
+    } else {
+        (mode == "owner-missing").then_some(trusted_launch::FixtureOwner::Missing)
+    };
     thread::scope(|scope| {
-        let worker =
-            scope.spawn(move || run_with_store(store, &[], false, None, worker_stop, None));
+        let worker = scope
+            .spawn(move || run_with_store(store, &[], false, None, worker_stop, None, required));
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut cancel = None;
         let mut unspent_when_cancelled = false;
@@ -317,13 +424,18 @@ fn daemon_entrypoint() {
         let (state, pid, exit, consumed, _, _) =
             observed.expect("daemon did not settle the native child");
         assert_eq!(exit, Some(0));
-        if mode == "ack" {
+        if matches!(mode.as_str(), "ack" | "owner-confirmed") {
             assert_eq!(state, "SUCCEEDED");
             assert!(consumed.is_some());
             assert_eq!(
                 fs::read_to_string(install.join("ack-after-consume")).unwrap(),
                 pid.unwrap().to_string()
             );
+        } else if matches!(mode.as_str(), "owner-missing" | "owner-disconnected") {
+            assert_eq!(state, "UNKNOWN");
+            assert!(consumed.is_some());
+            assert!(install.join("owner-no-ack").is_file());
+            assert!(!install.join("ack-after-consume").exists());
         } else if let Some(competing) = competing {
             assert!(
                 proof_released,
@@ -369,6 +481,10 @@ fn daemon_entrypoint() {
             );
         }
     });
+    if let Some(owner) = owner {
+        assert!(owner.status(Duration::from_secs(5)).success());
+        assert!(install.join("owner-saw-consume").is_file());
+    }
     mark_completed();
 }
 
@@ -388,7 +504,8 @@ fn run_public_schedule(install: &Path, directory: &Path, exe: &Path, mode: &str)
         .replace(
             "adapter: process",
             &format!(
-                "adapter: process\n    trustedLaunch: {{version: 1, payloadSha256: '{}'}}",
+                "adapter: process\n    trustedLaunch: {{version: {}, payloadSha256: '{}'}}",
+                if mode == "scheduled-owner" { 2 } else { 1 },
                 digest()
             ),
         );
@@ -396,6 +513,35 @@ fn run_public_schedule(install: &Path, directory: &Path, exe: &Path, mode: &str)
     fs::write(&path, source).unwrap();
     fs::write(install.join("mode"), mode).unwrap();
     let manifest = Manifest::read(&path).unwrap();
+    if mode == "scheduled-invalid-owner" {
+        let store = Store::open(directory).unwrap();
+        fs::write(directory.join("trusted-owner.json"), b"not an owner config").unwrap();
+        drop(store);
+    }
+    let owner = if mode == "scheduled-owner" {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let mut store = Store::open(directory).unwrap();
+        store.apply(&manifest, crate::now_us()).unwrap();
+        let (workload, revision, _) = store.manifest_for("local/manual-example").unwrap();
+        let route = directory.join("trusted-owner.sock");
+        let process = OwnedChild::launch(exe, OWNER, mode, &route);
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(directory.join("trusted-owner.json"))
+            .unwrap();
+        file.write_all(&serde_json::to_vec(&json!({"instanceId": store.instance_id().unwrap(), "workloadId": workload, "revisionId": revision, "payloadSha256": digest(), "ownerPid": process.0.id(), "ownerExecutable": exe})).unwrap()).unwrap();
+        drop(store);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !install.join("owner-ready").is_file() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        Some(process)
+    } else {
+        None
+    };
     let manifests = if mode == "scheduled-restored" {
         let source = install.join("source");
         let mut donor = Store::open(&source).unwrap();
@@ -460,6 +606,13 @@ fn run_public_schedule(install: &Path, directory: &Path, exe: &Path, mode: &str)
         )
         .unwrap();
     assert_eq!(row.0.to_string(), marker);
+    if let Some(owner) = owner {
+        assert!(owner.status(Duration::from_secs(5)).success());
+        assert_eq!(
+            fs::read_to_string(install.join("owner-saw-consume")).unwrap(),
+            attempt.attempt_id
+        );
+    }
 }
 
 #[test]
@@ -484,7 +637,10 @@ fn native_child_entrypoint() {
     let evidence =
         Connection::open_with_flags(directory.join("state.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
-    let trigger = if matches!(mode.as_str(), "scheduled" | "scheduled-restored") {
+    let trigger = if matches!(
+        mode.as_str(),
+        "scheduled" | "scheduled-restored" | "scheduled-owner" | "scheduled-invalid-owner"
+    ) {
         "SCHEDULE"
     } else {
         "MANUAL"
@@ -537,6 +693,8 @@ fn native_child_entrypoint() {
     }
     let ack = if mode == "lost-ack" {
         ExpectedAck::Abandon
+    } else if matches!(mode.as_str(), "owner-missing" | "owner-disconnected") {
+        ExpectedAck::NoBytes
     } else {
         ExpectedAck::Frame
     };
@@ -579,6 +737,110 @@ fn native_child_entrypoint() {
         }
     } else {
         assert!(consume_time().is_some());
-        fs::write(install.join("ack-after-consume"), pid.to_string()).unwrap();
+        let marker = if matches!(mode.as_str(), "owner-missing" | "owner-disconnected") {
+            "owner-no-ack"
+        } else {
+            "ack-after-consume"
+        };
+        fs::write(install.join(marker), pid.to_string()).unwrap();
     }
+}
+
+#[test]
+#[ignore = "separate owner process used by the real daemon fixture"]
+fn owner_entrypoint() {
+    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+    use std::{
+        io::Write,
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+    };
+    let exe = std::env::current_exe().unwrap();
+    let install = exe.parent().unwrap();
+    let path =
+        PathBuf::from(std::env::var_os(crate::trusted_launch_transport::fixture::ROUTE).unwrap());
+    let mode = std::env::var(crate::trusted_launch_transport::fixture::MODE).unwrap();
+    assert_eq!(
+        path,
+        if mode == "scheduled-owner" {
+            install.join("state/trusted-owner.sock")
+        } else {
+            install.join("owner.sock")
+        }
+    );
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(install.join("owner-ready"), []).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let parent = nix::unistd::getppid().as_raw();
+    let peer = getsockopt(&stream, PeerCredentials).unwrap();
+    assert_eq!(
+        (peer.pid(), peer.uid()),
+        (parent, nix::unistd::geteuid().as_raw())
+    );
+    assert_eq!(fs::read_link(format!("/proc/{parent}/exe")).unwrap(), exe);
+    let mut header = [0; 3];
+    stream.read_exact(&mut header).unwrap();
+    assert_eq!(header[0], 1);
+    let len = usize::from(u16::from_be_bytes([header[1], header[2]]));
+    assert!((1..=1021).contains(&len));
+    let mut bytes = vec![0; len];
+    stream.read_exact(&mut bytes).unwrap();
+    let (identity, worker_pid) = if mode == "scheduled-owner" {
+        let (identity, expiry, pid, cutoff_ns): ([String; 7], i64, u32, i64) =
+            serde_json::from_slice(&bytes).unwrap();
+        assert!(expiry > crate::now_us());
+        let raw = nix::time::ClockId::from_raw(nix::libc::CLOCK_MONOTONIC_RAW)
+            .now()
+            .unwrap();
+        let remaining_ns = cutoff_ns - (raw.tv_sec() * 1_000_000_000 + raw.tv_nsec());
+        assert!((1..=5_000_000_000).contains(&remaining_ns));
+        (identity, Some(pid))
+    } else {
+        (serde_json::from_slice(&bytes).unwrap(), None)
+    };
+    let [_, _, _, execution, attempt, trigger, payload] = identity;
+    assert_eq!(
+        (trigger, payload),
+        (
+            (if mode == "scheduled-owner" {
+                "SCHEDULE"
+            } else {
+                "MANUAL"
+            })
+            .into(),
+            digest()
+        )
+    );
+    let db = Connection::open_with_flags(
+        install.join("state/state.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let spent: bool = db.query_row("SELECT c.consumed_at_us IS NOT NULL AND a.execution_id=?2 FROM trusted_launch_claims c JOIN attempts a ON a.id=c.attempt_id WHERE c.attempt_id=?1", [&attempt,&execution], |r|r.get(0)).unwrap();
+    assert!(spent);
+    if let Some(worker_pid) = worker_pid {
+        let stored: u32 = db
+            .query_row(
+                "SELECT json_extract(external_handle_json,'$.pid') FROM attempts WHERE id=?1",
+                [&attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(worker_pid, stored);
+    }
+    fs::write(install.join("owner-saw-consume"), attempt).unwrap();
+    if matches!(mode.as_str(), "owner-confirmed" | "scheduled-owner") {
+        header[0] = 2;
+        stream.write_all(&header).unwrap();
+        stream.write_all(&bytes).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    }
+    mark_completed();
 }

@@ -32,6 +32,45 @@ fn trusted_launch_v1_validates_the_pinned_job_and_retains_its_exact_digest() {
 }
 
 #[test]
+fn trusted_launch_owner_required_version_pins_a_distinct_revision() {
+    let mut document = pinned();
+    let (version_one, old_hash) = Manifest::parse(&document.to_string())
+        .unwrap()
+        .canonical()
+        .unwrap();
+    document["spec"]["execution"]["trustedLaunch"]["version"] = json!(2);
+    let manifest = Manifest::parse(&document.to_string()).unwrap();
+    assert!(
+        manifest
+            .spec
+            .execution
+            .trusted_launch
+            .as_ref()
+            .unwrap()
+            .requires_owner()
+    );
+    let (version_two, new_hash) = manifest.canonical().unwrap();
+    assert_ne!(old_hash, new_hash);
+    assert_eq!(
+        version_one.replacen(
+            "\"trustedLaunch\":{\"version\":1,",
+            "\"trustedLaunch\":{\"version\":2,",
+            1
+        ),
+        version_two
+    );
+}
+
+#[test]
+fn owner_required_version_refuses_one_shot_workloads() {
+    let mut document = pinned();
+    document["kind"] = json!("OneShotJob");
+    assert!(Manifest::parse(&document.to_string()).is_ok());
+    document["spec"]["execution"]["trustedLaunch"]["version"] = json!(2);
+    assert!(Manifest::parse(&document.to_string()).is_err());
+}
+
+#[test]
 fn trusted_launch_rejects_malformed_opt_in_instead_of_treating_it_as_absent() {
     for malformed in [
         json!(null),
@@ -42,7 +81,7 @@ fn trusted_launch_rejects_malformed_opt_in_instead_of_treating_it_as_absent() {
         json!({"payloadSha256": DIGEST}),
         json!({"version": "1", "payloadSha256": DIGEST}),
         json!({"version": 1.0, "payloadSha256": DIGEST}),
-        json!({"version": 2, "payloadSha256": DIGEST}),
+        json!({"version": 3, "payloadSha256": DIGEST}),
         json!({"version": 1, "payloadSha256": 123}),
         json!({"version": 1, "payloadSha256": DIGEST, "extra": true}),
         json!({"version": 1, "payloadSha256": &DIGEST[1..]}),

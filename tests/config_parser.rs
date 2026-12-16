@@ -27,7 +27,6 @@ fn public_trusted_launch_round_trips_without_changing_legacy_hashes() {
             (pinned, new_hash)
         );
         for invalid in [
-            source.replace("version: 1", "version: 2"),
             source.replace("owner: file", "owner: api"),
             source.replace(&"a".repeat(64), &"A".repeat(64)),
             source.replace(

@@ -326,7 +326,7 @@ fn untrusted_or_invalid_pinned_configuration_cannot_request_trusted_start() {
     for opt in [
         None,
         Some(serde_json::Value::Null),
-        Some(serde_json::json!({"version":2,"payloadSha256":DIGEST})),
+        Some(serde_json::json!({"version":3,"payloadSha256":DIGEST})),
         Some(serde_json::json!({"version":1,"payloadSha256":"xyz"})),
         Some(serde_json::json!({"version":1,"payloadSha256":DIGEST,"extra":false})),
     ] {

@@ -17,10 +17,27 @@ pub(super) enum Handoff {
     Granted,
 }
 
+use crate::trusted_launch_transport::owner::{OwnerEndpoint, OwnerExchange};
+use std::sync::Arc;
+
+#[cfg(test)]
+pub(super) enum FixtureOwner {
+    Missing,
+    Socket {
+        route: std::path::PathBuf,
+        exe: std::path::PathBuf,
+        pid: i32,
+    },
+}
+
 pub(super) struct Active {
     pending: PendingTrustedLaunch,
     transport: ParentPoll,
     consumed: bool,
+    #[cfg(test)]
+    fixture_owner: Option<FixtureOwner>,
+    owner_endpoint: Option<Arc<OwnerEndpoint>>,
+    owner_exchange: Option<OwnerExchange>,
 }
 
 pub(super) fn retire_recovered_routes(store: &Store) -> Result<()> {
@@ -34,8 +51,25 @@ pub(super) fn dispatch(
     store: &mut Store,
     launch: &Launch,
     shutdown: &AtomicBool,
+    owner_endpoint: Option<&Arc<OwnerEndpoint>>,
     #[cfg(test)] before_native_spawn: Option<&dyn Fn(&Path)>,
+    #[cfg(test)] fixture_owner: Option<FixtureOwner>,
 ) -> Result<Option<(RunningProcess, Handoff)>> {
+    let pin = launch
+        .manifest
+        .spec
+        .execution
+        .trusted_launch
+        .as_ref()
+        .expect("trusted dispatch requires opt-in");
+    let owner_endpoint = owner_endpoint.filter(|_| pin.requires_owner());
+    let owner_configured = owner_endpoint.is_some();
+    #[cfg(test)]
+    let owner_configured = owner_configured || fixture_owner.is_some();
+    if pin.requires_owner() && !owner_configured {
+        store.reject_before_start(launch, crate::now_us())?;
+        return Ok(None);
+    }
     let (attempt, executable) = match Attempt::bind(&store.directory, handoff_budget(launch))
         .and_then(|route| {
             Executable::pin(Path::new(&launch.manifest.spec.execution.command))
@@ -63,6 +97,7 @@ pub(super) fn dispatch(
     let transport = match pending
         .wire_identity()
         .ok()
+        .filter(|wire| owner_endpoint.is_none_or(|owner| owner.matches_witness(wire)))
         .and_then(|wire| ParentPoll::new(attempt, executable, &wire).ok())
     {
         Some(transport) => transport,
@@ -109,6 +144,10 @@ pub(super) fn dispatch(
             pending,
             transport,
             consumed: false,
+            #[cfg(test)]
+            fixture_owner,
+            owner_endpoint: owner_endpoint.cloned(),
+            owner_exchange: None,
         })),
         Err(error) if error.code == "STATE_CONFLICT" => Handoff::Refused,
         Err(_) => Handoff::Uncertain,
@@ -138,6 +177,20 @@ impl Handoff {
             *self = no_ack;
             return;
         }
+        if let Some(exchange) = &mut active.owner_exchange {
+            if !matches!(process.child_for_trusted_handoff().try_wait(), Ok(None)) {
+                *self = Self::Uncertain;
+                return;
+            }
+            match exchange.poll() {
+                Ok(false) => {}
+                Ok(true) if live_window() && active.transport.permit_ack().is_ok() => {
+                    active.owner_exchange = None;
+                }
+                _ => *self = Self::Uncertain,
+            }
+            return;
+        }
         match active
             .transport
             .poll(process.child_for_trusted_handoff(), live_window)
@@ -154,6 +207,42 @@ impl Handoff {
                     }) {
                         Ok(ClaimDecision::Fresh) => {
                             active.consumed = true;
+                            if let Some(owner) = active.owner_endpoint.take() {
+                                if live_window()
+                                    && let Ok(wire) = active.pending.wire_identity()
+                                    && let Ok(exchange) = owner.begin(
+                                        &wire,
+                                        active.pending.expires_at_us(),
+                                        pid,
+                                        active.transport.owner_deadline(),
+                                    )
+                                {
+                                    active.owner_exchange = Some(exchange);
+                                } else {
+                                    *self = Self::Uncertain;
+                                }
+                                return;
+                            }
+                            #[cfg(test)]
+                            if let Some(owner) = active.fixture_owner.take() {
+                                if let FixtureOwner::Socket { route, exe, pid } = owner
+                                    && live_window()
+                                    && let (Ok(pin), Ok(wire)) =
+                                        (Executable::pin(&exe), active.pending.wire_identity())
+                                    && let Ok(exchange) = OwnerExchange::connect_pinned(
+                                        &route,
+                                        pin,
+                                        pid,
+                                        &wire,
+                                        active.transport.owner_deadline(),
+                                    )
+                                {
+                                    active.owner_exchange = Some(exchange);
+                                } else {
+                                    *self = Self::Uncertain;
+                                }
+                                return;
+                            }
                             if active.transport.permit_ack().is_err() {
                                 *self = Self::Uncertain;
                             }

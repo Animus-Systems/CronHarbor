@@ -148,6 +148,10 @@ impl PendingTrustedLaunch {
         (self.requested_at_us..self.expires_at_us).contains(&now_us)
     }
 
+    pub(crate) fn expires_at_us(&self) -> i64 {
+        self.expires_at_us
+    }
+
     pub(crate) fn wire_identity(&self) -> Result<Vec<u8>> {
         let identity = &self.identity;
         serde_json::to_vec(&(

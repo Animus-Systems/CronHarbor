@@ -31,6 +31,8 @@ use std::{net::Shutdown, thread};
 mod custody;
 #[cfg(test)]
 pub(crate) mod fixture;
+#[path = "server/trusted_launch_owner.rs"]
+pub(crate) mod owner;
 pub(crate) use custody::retire_stale_route;
 
 const HEADER_LEN: usize = 3;
@@ -592,6 +594,10 @@ impl ParentPoll {
 
     pub(crate) fn unexpired(&self) -> bool {
         Instant::now() < self.deadline
+    }
+
+    pub(crate) fn owner_deadline(&self) -> Instant {
+        self.deadline
     }
 
     pub(crate) fn permit_ack(&mut self) -> io::Result<()> {

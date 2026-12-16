@@ -160,10 +160,16 @@ pub struct Execution {
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TrustedLaunchOptIn {
-    #[schemars(range(min = 1, max = 1))]
+    #[schemars(range(min = 1, max = 2))]
     pub version: u8,
     #[schemars(length(min = 64, max = 64), regex(pattern = "^[a-f0-9]{64}$"))]
     pub payload_sha256: String,
+}
+
+impl TrustedLaunchOptIn {
+    pub(crate) fn requires_owner(&self) -> bool {
+        self.version == 2
+    }
 }
 
 fn read_trusted_launch<'de, D: serde::Deserializer<'de>>(
@@ -642,13 +648,14 @@ impl Manifest {
                 .file_name()
                 .and_then(|name| name.to_str());
             if !cfg!(target_os = "linux")
-                || pin.version != 1
+                || !matches!(pin.version, 1 | 2)
                 || pin.payload_sha256.len() != 64
                 || !pin
                     .payload_sha256
                     .bytes()
                     .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                 || !matches!(self.kind.as_str(), "ScheduledJob" | "OneShotJob")
+                || (pin.requires_owner() && self.kind != "ScheduledJob")
                 || s.owner != "file"
                 || e.adapter != "process"
                 || s.retry.max_attempts != 1

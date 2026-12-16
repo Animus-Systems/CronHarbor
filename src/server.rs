@@ -220,6 +220,8 @@ pub fn run_with_settings(
         shutdown,
         #[cfg(all(test, target_os = "linux"))]
         None,
+        #[cfg(all(test, target_os = "linux"))]
+        None,
     )
 }
 
@@ -230,7 +232,19 @@ fn run_with_store(
     alerts: Option<crate::config::AlertConfig>,
     shutdown: Arc<AtomicBool>,
     #[cfg(all(test, target_os = "linux"))] before_native_spawn: Option<&dyn Fn(&Path)>,
+    #[cfg(all(test, target_os = "linux"))] mut fixture_owner: Option<trusted_launch::FixtureOwner>,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let owner_endpoint =
+        match crate::trusted_launch_transport::owner::OwnerEndpoint::load(&store.directory) {
+            Ok(endpoint) => endpoint,
+            Err(_) => {
+                // v2 refuses before spawn without a pinned owner. A stale PID or
+                // bad owner settings must not take down unrelated installations/jobs.
+                eprintln!("TRUSTED_OWNER_CONFIG_INVALID: owner-required launches unavailable");
+                None
+            }
+        };
     #[cfg(not(feature = "webhooks"))]
     let _ = alerts;
     #[cfg(feature = "webhooks")]
@@ -685,8 +699,22 @@ fn run_with_store(
                         &mut store,
                         &launch,
                         &shutdown,
+                        owner_endpoint.as_ref(),
                         #[cfg(test)]
                         before_native_spawn,
+                        #[cfg(test)]
+                        if launch
+                            .manifest
+                            .spec
+                            .execution
+                            .trusted_launch
+                            .as_ref()
+                            .is_some_and(crate::config::TrustedLaunchOptIn::requires_owner)
+                        {
+                            fixture_owner.take()
+                        } else {
+                            None
+                        },
                     )? {
                         handoffs.insert(launch.attempt_id.clone(), handoff);
                         native.push((launch, process));

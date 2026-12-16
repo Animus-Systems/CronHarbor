@@ -844,7 +844,7 @@
         "version": {
           "type": "integer",
           "format": "uint8",
-          "maximum": 1,
+          "maximum": 2,
           "minimum": 1
         }
       },
